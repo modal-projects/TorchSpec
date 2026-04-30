@@ -993,3 +993,104 @@ index 000000000..24af14b7a
 +
 +    def is_empty(self) -> bool:
 +        return len(self.data_ids) == 0
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -945,6 +945,8 @@
+         else:
+             self.norm = PPMissingLayer()
+ 
++        self.layers_to_capture = []
++
+     def get_input_embeddings(self):
+         return self.embed_tokens
+ 
+@@ -978,9 +980,14 @@
+             hidden_states = pp_proxy_tensors["hidden_states"]
+             residual = pp_proxy_tensors["residual"]
+ 
++        aux_hidden_states = []
+         # Pass through decoder layers
+         for layer_idx in range(self.start_layer, self.end_layer):
+             layer = self.layers[layer_idx]
++            if layer_idx in self.layers_to_capture:
++                aux_hidden_states.append(
++                    hidden_states + residual if residual is not None else hidden_states
++                )
+             with get_global_expert_distribution_recorder().with_current_layer(
+                 layer_idx
+             ):
+@@ -1018,6 +1025,9 @@
+             else:
+                 hidden_states, _ = self.norm(hidden_states, residual)
+ 
++        if len(aux_hidden_states) > 0:
++            return hidden_states, aux_hidden_states
++
+         return hidden_states
+ 
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+diff --git a/python/sglang/srt/models/qwen3_vl.py b/python/sglang/srt/models/qwen3_vl.py
+--- a/python/sglang/srt/models/qwen3_vl.py
++++ b/python/sglang/srt/models/qwen3_vl.py
+@@ -961,6 +961,7 @@
+         self.deepstack_embed_to_decoder_layer = range(
+             len(config.vision_config.deepstack_visual_indexes)
+         )
++        self.layers_to_capture = []
+ 
+     def get_deepstack_embeds(
+         self, layer_idx: int, input_deepstack_embeds: Optional[torch.Tensor]
+@@ -1130,6 +1131,9 @@
+         self.num_deepstack_embeddings = len(self.deepstack_visual_indexes)
+         self.use_deepstack = {Modality.IMAGE: True, Modality.VIDEO: True}
+ 
++        # For EAGLE3 support
++        self.capture_aux_hidden_states = False
++
+     def separate_deepstack_embeds(self, embedding):
+         assert (
+             embedding.shape[-1] % (1 + self.num_deepstack_embeddings) == 0
+@@ -1246,6 +1250,10 @@
+             pp_proxy_tensors=pp_proxy_tensors,
+         )
+ 
++        aux_hidden_states = None
++        if self.capture_aux_hidden_states:
++            hidden_states, aux_hidden_states = hidden_states
++
+         if self.pp_group.is_last_rank:
+             if not get_embedding:
+                 return self.logits_processor(
+@@ -1253,6 +1261,7 @@
+                     hidden_states,
+                     self.lm_head,
+                     forward_batch,
++                    aux_hidden_states,
+                 )
+             else:
+                 return self.pooler(hidden_states, forward_batch)
+@@ -1344,5 +1353,23 @@
+                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                 weight_loader(param, loaded_weight)
+ 
++    def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):
++        if not self.pp_group.is_last_rank:
++            return
++
++        self.capture_aux_hidden_states = True
++        if layer_ids is None:
++            # self.config is reassigned in __init__: it is the full Qwen3VLConfig
++            # when language_model_cls is Qwen3LLMModel (default), and the inner
++            # text_config when an alternate language model is used (qwen3-omni,
++            # Qwen3.5). Look up num_hidden_layers on whichever level exposes it.
++            text_cfg = getattr(self.config, "text_config", self.config)
++            num_layers = text_cfg.num_hidden_layers
++            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
++        else:
++            # we plus 1 here because in sglang, for the ith layer, it takes the output
++            # of the (i-1)th layer as aux hidden state
++            self.model.layers_to_capture = [val + 1 for val in layer_ids]
++
+ 
+ EntryClass = Qwen3VLForConditionalGeneration

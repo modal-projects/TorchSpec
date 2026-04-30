@@ -127,7 +127,16 @@ class MooncakeConfig:
 
         local_hostname = getattr(args, "mooncake_local_hostname", None)
         if local_hostname is None or local_hostname == "localhost":
-            local_hostname = RayActor.get_node_ip()
+            # Honor MOONCAKE_LOCAL_HOSTNAME if set explicitly. RayActor.get_node_ip()
+            # falls back to whatever interface ray._private.services picks, which
+            # on Modal is eth0 (172.20.x.x — unreachable cross-node). The cluster
+            # orchestration knows the right interface (overlay0 / 10.100.0.x) and
+            # can pre-set the env var per-node.
+            env_hostname = os.environ.get("MOONCAKE_LOCAL_HOSTNAME", "").strip()
+            if env_hostname and env_hostname != "localhost":
+                local_hostname = env_hostname
+            else:
+                local_hostname = RayActor.get_node_ip()
 
         kwargs = {
             "local_hostname": local_hostname,
@@ -152,6 +161,15 @@ class MooncakeConfig:
                 getattr(args, "max_seq_length", 8192),
             ),
             "hidden_dim": getattr(args, "mooncake_hidden_dim", 4096),
+            "get_retry_max_wait_seconds": getattr(
+                args, "mooncake_get_retry_max_wait_seconds", 60.0
+            ),
+            "get_retry_wait_seconds": getattr(
+                args, "mooncake_get_retry_wait_seconds", 0.5
+            ),
+            "get_retry_log_interval_seconds": getattr(
+                args, "mooncake_get_retry_log_interval_seconds", 10.0
+            ),
         }
 
         if metadata_server is not None:

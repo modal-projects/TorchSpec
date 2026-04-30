@@ -1,0 +1,95 @@
+# Qwen3.5 VLM Eagle3 training (SGLang backend).
+#
+# Defaults to Qwen/Qwen3.5-9B (dense, multimodal) — the validated baseline.
+# To target a MoE variant (e.g. Qwen/Qwen3.5-35B-A3B, Qwen/Qwen3.5-397B-A17B),
+# update:
+#   - model.target_model_path
+#   - inference.aux_hidden_states_layers (mirror [3, N//2, N-3] for the
+#     target's num_hidden_layers)
+#   - inference.sglang.tp_size + nnodes (size to fit the larger weights)
+#   - mooncake.hidden_dim (text_config.hidden_size of the target)
+#   - the corresponding draft_model_config dimensions
+#     (configs/draft_models/qwen3_5_moe_vlm_eagle3.json)
+#
+# GPU allocation (default — Qwen3.5-9B):
+#   - 1 GPU  for inference (TP=1)
+#   - 2 GPUs for training (DP/FSDP)
+#   - Total: 3 GPUs (round up to 4 in practice)
+#
+# Usage:
+#   python -m torchspec.train_entry --config configs/sglang_qwen3_5_vlm.yaml
+#   ./examples/qwen3_5-vlm-single-node/run.sh
+
+model:
+  target_model_path: Qwen/Qwen3.5-9B
+  trust_remote_code: true
+  embedding_key: model.language_model.embed_tokens.weight
+  lm_head_key: lm_head.weight
+  norm_key: model.language_model.norm.weight
+
+dataset:
+  train_data_path: ../examples/data/sample_conversations.jsonl
+  # eval_data_path: ../examples/data/eval_conversations.jsonl
+  # eval_interval: 100
+  chat_template: qwen3.5-vlm
+  defer_tokenization: true
+
+training:
+  attention_backend: flex_attention
+  micro_batch_size: 1
+  draft_accumulation_steps: 1
+  learning_rate: 1e-4
+  max_concurrent_batches: 1
+  max_grad_norm: 1.0
+  max_seq_length: 16384
+  num_epochs: 1
+  seed: 42
+  training_num_gpus_per_node: 2
+  training_num_nodes: 1
+  ttt_length: 4
+  save_per_epoch: true
+  warmup_ratio: 0.015
+  gradient_checkpointing: true
+
+inference:
+  inference_engine_type: sgl
+  inference_num_gpus: 1
+  inference_num_gpus_per_engine: 1
+  inference_num_gpus_per_node: 1
+  max_sample_pool_size: 32
+  inference_buffer_threshold: 8
+  inference_batch_size: 4
+  # Layer ids for aux hidden state capture (early/middle/late). Adjust to the
+  # target's num_hidden_layers; the values below match Qwen3.5-9B (36 layers)
+  # and follow the [3, N//2, N-3] convention from configs/vllm_qwen3_5_35b.yaml.
+  aux_hidden_states_layers: [3, 18, 33]
+  sglang:
+    tp_size: 1
+    mem_fraction_static: 0.7
+    enable_multimodal: true
+
+mooncake:
+  master_server_address: null
+  metadata_server: null
+  hidden_dim: 4096   # Qwen3.5-9B text_config.hidden_size; bump for larger Qwen3.5 targets
+  protocol: tcp
+  global_segment_size: 16GB
+  local_buffer_size: 4GB
+
+output_dir: ./outputs/qwen3_5-vlm
+cache_dir: ./cache/qwen3_5-vlm
+model_download_dir: null
+
+debug:
+  save_debug_train_data: null
+  debug_train_only: false
+  debug_inference_only: false
+
+logging:
+  report_to: none
+  wandb_key: null
+  wandb_project: train_qwen3_5_vlm
+  wandb_team: null
+  wandb_group: null
+  wandb_mode: online
+  wandb_random_suffix: true

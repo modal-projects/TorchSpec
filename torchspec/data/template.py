@@ -223,6 +223,45 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+
+# Qwen3.5 VLM with thinking enabled. Mirrors SpecForge's "qwen3.5" template
+# (assistant_header bakes in `<think>\n` because Qwen3.5's chat template
+# auto-injects it at render time when enable_thinking=True).
+# image_placeholder follows the Qwen-VL family convention; SGLang re-expands
+# it server-side against the supplied image_data.
+TEMPLATE_REGISTRY.register(
+    name="qwen3.5-vlm",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n<think>\n",
+        user_header="<|im_start|>user\n",
+        system_prompt="You are a helpful assistant.",
+        end_of_turn_token="<|im_end|>\n",
+        parser_type="thinking",
+        enable_thinking=True,
+        image_placeholder="<|vision_start|><|image_pad|><|vision_end|>",
+    ),
+)
+
+# No-think VLM variant. Qwen3.5's chat template, with enable_thinking=False,
+# auto-injects an empty `<think>\n\n</think>\n\n` block into the assistant
+# header at render time — so we bake it into assistant_header for stable
+# loss-mask alignment (the dynamic mask only marks tokens AFTER the header
+# as loss-active, matching SpecForge's qwen3.5-instruct definition).
+# parser_type="thinking" so ThinkingParser appends the trailing assistant turn
+# correctly; the parser passes enable_thinking=False to the tokenizer.
+TEMPLATE_REGISTRY.register(
+    name="qwen3.5-vlm-instruct",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        user_header="<|im_start|>user\n",
+        system_prompt="You are a helpful assistant.",
+        end_of_turn_token="<|im_end|>\n",
+        parser_type="thinking",
+        enable_thinking=False,
+        image_placeholder="<|vision_start|><|image_pad|><|vision_end|>",
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="deepseek-v3",
     template=ChatTemplate(

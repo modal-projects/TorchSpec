@@ -6,6 +6,8 @@ Training examples ordered from simplest to most advanced.
 |---------|------|---------|-------|-------|------------|
 | [hf-quickstart](hf-quickstart/) | 3 | HuggingFace | Qwen3-8B | 1 | Easiest |
 | [qwen3-8b-single-node](qwen3-8b-single-node/) | 4+ | SGLang | Qwen3-8B | 1 | Easy |
+| [qwen3_5-vlm-single-node](qwen3_5-vlm-single-node/) | 3+ | SGLang | Qwen3.5-VLM (default 9B; scales to 35B-A3B / 397B-A17B MoE) | 1 | Medium |
+| [qwen3_5-397b-a17b-2node-h200](qwen3_5-397b-a17b-2node-h200/) | 16 | SGLang | Qwen3.5-397B-A17B (multimodal MoE) | 2 | Advanced |
 | [kimi-k25-2node-h200](kimi-k25-2node-h200/) | 16 | SGLang | Kimi-K2.5 | 2 | Advanced |
 | [kimi-k25-3node-h100](kimi-k25-3node-h100/) | 24 | SGLang | Kimi-K2.5 | 3 | Advanced |
 

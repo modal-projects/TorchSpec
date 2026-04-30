@@ -132,10 +132,28 @@ class Trainer(abc.ABC):
         if mooncake_config is None:
             mooncake_config = MooncakeConfig.from_flat_args(self.args)
 
+        # Trainer has global_segment_size=0 — it doesn't contribute a segment,
+        # only consumes data from the inference engine's segment. Cross-node
+        # fetches are driven by the *segment owner's* protocol (inference),
+        # so the trainer's protocol setting only governs how its own
+        # (nonexistent) segment would be advertised. Forcing TCP here sidesteps
+        # two problems on Modal:
+        #   1. Trainer-side RDMA Client::Create failures (error=-600 INVALID_PARAMS)
+        #      observed when the head node colocates mooncake_master with
+        #      8 trainer ranks all trying to grab ibverbs contexts.
+        #   2. With segment_size=0 the trainer never opens a TCP listener
+        #      that other clients would connect to, so the eth0/overlay0
+        #      TCP-NIC binding issue is moot for the trainer process.
+        # Override via TORCHSPEC_TRAINER_MOONCAKE_PROTOCOL env var if needed.
+        import os as _os
+        trainer_protocol = _os.environ.get(
+            "TORCHSPEC_TRAINER_MOONCAKE_PROTOCOL", "tcp"
+        )
         mooncake_config = dataclasses.replace(
             mooncake_config,
             global_segment_size=0,
             async_put_pool_size=0,
+            protocol=trainer_protocol,
         )
 
         store = EagleMooncakeStore(mooncake_config)

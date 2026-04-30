@@ -360,8 +360,10 @@ class ThinkingParser(GeneralParser):
             raise Exception(f"The last message is not assistant but {messages[-1]['role']}")
 
     def format(self, conversation: "Conversation", **kwargs) -> str:
-        if self.chat_template.enable_thinking:
-            kwargs["enable_thinking"] = True
+        # Pass enable_thinking explicitly (True or False) so no-think Qwen3.5
+        # variants don't inherit the tokenizer's default-True and inject a
+        # stray <think>\n at the assistant header.
+        kwargs["enable_thinking"] = self.chat_template.enable_thinking
         return super().format(conversation, **kwargs)
 
 

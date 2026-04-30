@@ -1,0 +1,106 @@
+# Qwen3.5-397B-A17B Eagle3 training (multimodal MoE) — 2-node setup (H200)
+#
+# Node layout (16 GPUs across 2 nodes):
+#   - 1 node (8 GPUs) for inference via sgl.Engine with TP=8
+#   - 1 node (8 GPUs) for training (FSDP/DP)
+#
+# Usage:
+#   bash examples/qwen3_5-397b-a17b-2node-h200/run.sh
+#
+# Notes on dimensions and aux layers:
+#   - hidden_size, num_attention_heads, num_key_value_heads, head_dim, vocab_size
+#     in configs/draft_models/qwen3_5_moe_vlm_eagle3.json default to the
+#     Qwen3.5-9B values (the validated baseline). For 397B-A17B align them with
+#     the target's text_config (read from the HF config.json after the snapshot
+#     is downloaded).
+#   - inference.aux_hidden_states_layers below uses N=64-layer assumption
+#     (early/middle/late = [3, 32, 61]). Re-pin to N//2 / N-3 for the actual
+#     num_hidden_layers reported by the target's text_config.
+
+model:
+  target_model_path: Qwen/Qwen3.5-397B-A17B
+  trust_remote_code: true
+  embedding_key: model.language_model.embed_tokens.weight
+  lm_head_key: lm_head.weight
+  norm_key: model.language_model.norm.weight
+
+dataset:
+  train_data_path: ../examples/data/sample_conversations.jsonl
+  eval_data_path: ../examples/data/eval_conversations.jsonl
+  chat_template: qwen3.5-vlm
+  defer_tokenization: true
+
+training:
+  max_seq_length: 20000
+  seed: 42
+  micro_batch_size: 1
+  num_epochs: 3
+  save_interval: 5000
+  learning_rate: 5e-5
+  warmup_ratio: 0.015
+  max_grad_norm: 1
+  ttt_length: 4
+  draft_accumulation_steps: 1
+  training_num_nodes: 1
+  training_num_gpus_per_node: 8
+  attention_backend: flex_attention
+  max_concurrent_batches: 1
+  gradient_checkpointing: true
+  distributed_timeout_minutes: 30
+
+inference:
+  inference_engine_type: sgl
+  inference_num_gpus: 8
+  inference_num_gpus_per_engine: 8
+  inference_num_gpus_per_node: 8
+  max_sample_pool_size: 32
+  inference_buffer_threshold: 8
+  inference_fetch_batch: 32
+  inference_batch_size: 4
+  # Early / middle / late aux capture, aligned to a 64-layer assumption.
+  # Adjust to the target's actual num_hidden_layers (text_config) before launch.
+  aux_hidden_states_layers: [3, 32, 61]
+  sglang:
+    tp_size: 8
+    nnodes: 1
+    dist_init_addr: null
+    mem_fraction_static: 0.6
+    enable_multimodal: true
+    init_timeout: 1800
+    dist_timeout: 600
+    extra_args:
+      model_loader_extra_config:
+        enable_multithread_load: true
+        num_threads: 32
+      disable_flashinfer_autotune: true
+      watchdog_timeout: 1800
+
+mooncake:
+  master_server_address: null
+  metadata_server: null
+  hidden_dim: 4096   # placeholder: set to text_config.hidden_size of Qwen3.5-397B-A17B
+  global_segment_size: 96GB
+  local_buffer_size: 16GB
+  protocol: rdma   # change to tcp if RDMA is unavailable
+  enable_gpu_direct: false
+  device_name: mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11   # set to the actual NICs on your nodes
+
+
+output_dir: ./outputs/train_qwen3_5_397b_a17b_2node_h200
+cache_dir: ./cache/train_qwen3_5_397b_a17b_2node_h200
+model_download_dir: null
+
+debug:
+  save_debug_train_data: null
+  debug_train_only: false
+  debug_inference_only: false
+
+
+logging:
+  report_to: none
+  wandb_key: null
+  wandb_project: train_qwen3_5_397b_a17b
+  wandb_team: null
+  wandb_group: null
+  wandb_mode: online
+  wandb_random_suffix: true

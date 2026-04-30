@@ -132,16 +132,33 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         if mooncake_config is not None:
             logger.info(f"SglEngine rank {self.rank}: received mooncake_config={mooncake_config}")
 
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.connect(("8.8.8.8", 80))
-                local_ip = s.getsockname()[0]
-                s.close()
-            except Exception:
-                local_ip = "localhost"
-                logger.warning(
-                    f"SglEngine rank {self.rank}: failed to get local IP, using localhost"
-                )
+            # Honor MOONCAKE_LOCAL_HOSTNAME if explicitly set (e.g. by Modal's
+            # cluster orchestration to point at the overlay0 NIC). Without it
+            # we'd probe via 8.8.8.8 and pick the eth0 IP which is not
+            # reachable cross-node on Modal.
+            env_hostname = os.environ.get("MOONCAKE_LOCAL_HOSTNAME", "").strip()
+            if env_hostname and env_hostname != "localhost":
+                local_ip = env_hostname
+            else:
+                # Fallback: probe via the master's address so the route used
+                # for the local socket matches the route mooncake actually
+                # uses for cross-node transfers (overlay0 on Modal).
+                master_host = "8.8.8.8"
+                try:
+                    if mooncake_config.master_server_address:
+                        master_host = mooncake_config.master_server_address.split(":")[0]
+                except Exception:
+                    pass
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    s.connect((master_host, 80))
+                    local_ip = s.getsockname()[0]
+                    s.close()
+                except Exception:
+                    local_ip = "localhost"
+                    logger.warning(
+                        f"SglEngine rank {self.rank}: failed to get local IP, using localhost"
+                    )
 
             mooncake_config.local_hostname = local_ip
             mooncake_config.export_env()
