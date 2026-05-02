@@ -19,8 +19,9 @@
 # SOFTWARE.
 
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -54,7 +55,13 @@ class HostBuffer:
         nbytes = tensor.numel() * tensor.element_size()
 
         if offset + nbytes > self.size:
-            raise ValueError(f"Buffer overflow: need {offset + nbytes}, have {self.size}")
+            raise ValueError(
+                f"HostBuffer overflow: tensor needs {offset + nbytes} B, buffer is "
+                f"{self.size} B. Per-buffer is sized for one sample (batch=1); to fit, "
+                f"increase mooncake.host_buffer_size, lower max_seq_length, or shrink "
+                f"len(aux_hidden_states_layers). To free pinned-memory headroom for a "
+                f"larger per-buffer allocation, lower mooncake.async_put_pool_size."
+            )
 
         # Get a view into our buffer at the right offset
         host_view = self._tensor[offset : offset + nbytes]
@@ -122,12 +129,26 @@ class AsyncPutManager:
     because ``MooncakeDistributedStore`` is not thread-safe for concurrent puts.
     """
 
-    def __init__(self, store: Any, max_workers: int = 1):
+    def __init__(
+        self,
+        store: Any,
+        max_workers: int = 1,
+        store_full_error_codes: Tuple[int, ...] = (-200,),
+        store_full_wait_seconds: float = 0.5,
+        store_full_max_wait_seconds: float = 0.0,
+        store_full_log_interval_seconds: float = 5.0,
+    ):
         self._store = store
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="async_put")
         self._in_flight: Dict[int, Future] = {}
         self._last_error: Optional[BaseException] = None
         self._put_lock = threading.Lock()
+        self._store_full_codes = set(store_full_error_codes)
+        self._store_full_wait = max(store_full_wait_seconds, 0.05)
+        self._store_full_max_wait = max(store_full_max_wait_seconds, 0.0)
+        self._store_full_log_interval = max(
+            store_full_log_interval_seconds, self._store_full_wait
+        )
 
     def check_last_error(self) -> None:
         """Re-raise the first async failure that hasn't been surfaced yet."""
@@ -192,20 +213,113 @@ class AsyncPutManager:
             if device_index is not None:
                 torch.cuda.set_device(device_index)
             wait_event.synchronize()
-        with self._put_lock:
-            results = self._store.batch_put_from(keys, buffer_ptrs, sizes)
-        failures = [(k, r) for k, r in zip(keys, results) if r != 0]
-        if failures:
-            for k in keys:
-                try:
-                    self._store.remove(k)
-                except Exception:
-                    logger.debug(
-                        "Failed to remove partial key %s after async batch_put_from failure.",
-                        k,
-                    )
-            detail = ", ".join(f"{k} (code={r})" for k, r in failures)
-            raise RuntimeError(f"async batch_put_from failed: {detail}")
+
+        # Retry only keys that failed with a transient store-full code; pass-
+        # through keys (already succeeded) are excluded from subsequent calls.
+        # A store_full_max_wait of 0 disables the retry loop and falls through
+        # to the pre-existing fail-fast path (preserves the prior behaviour
+        # for callers that depend on tight upper bounds on flush latency).
+        pending_keys = list(keys)
+        pending_ptrs = list(buffer_ptrs)
+        pending_sizes = list(sizes)
+        start_time = time.time()
+        last_log = 0.0
+        attempt = 0
+
+        while True:
+            attempt += 1
+            with self._put_lock:
+                results = self._store.batch_put_from(
+                    pending_keys, pending_ptrs, pending_sizes
+                )
+
+            store_full: List[int] = []
+            hard_failures: List[Tuple[str, int]] = []
+            for i, (k, r) in enumerate(zip(pending_keys, results)):
+                if r == 0:
+                    continue
+                if r in self._store_full_codes:
+                    store_full.append(i)
+                else:
+                    hard_failures.append((k, r))
+
+            if hard_failures:
+                # Non-transient failure on at least one key — clean up every
+                # key from the original put (pending or already-succeeded) so
+                # the consumer never sees a partial write.
+                for k in keys:
+                    try:
+                        self._store.remove(k)
+                    except Exception:
+                        logger.debug(
+                            "Failed to remove partial key %s after async "
+                            "batch_put_from failure.",
+                            k,
+                        )
+                detail = ", ".join(f"{k} (code={r})" for k, r in hard_failures)
+                raise RuntimeError(f"async batch_put_from failed: {detail}")
+
+            if not store_full:
+                return  # all pending keys done
+
+            # Some keys hit store-full. Either give up (max_wait==0 keeps the
+            # old fail-fast contract) or wait and retry just those keys.
+            if self._store_full_max_wait <= 0.0:
+                for k in keys:
+                    try:
+                        self._store.remove(k)
+                    except Exception:
+                        logger.debug(
+                            "Failed to remove partial key %s after store-full.",
+                            k,
+                        )
+                detail = ", ".join(
+                    f"{pending_keys[i]} (code={results[i]})" for i in store_full
+                )
+                raise RuntimeError(
+                    f"async batch_put_from store-full (no retry, "
+                    f"store_full_max_wait_seconds=0): {detail}"
+                )
+
+            elapsed = time.time() - start_time
+            if elapsed >= self._store_full_max_wait:
+                for k in keys:
+                    try:
+                        self._store.remove(k)
+                    except Exception:
+                        logger.debug(
+                            "Failed to remove partial key %s after store-full "
+                            "retry timeout.",
+                            k,
+                        )
+                detail = ", ".join(
+                    f"{pending_keys[i]} (code={results[i]})" for i in store_full
+                )
+                raise RuntimeError(
+                    f"async batch_put_from store-full after "
+                    f"{elapsed:.1f}s of retries: {detail}"
+                )
+
+            now = time.time()
+            if last_log == 0.0 or (now - last_log) >= self._store_full_log_interval:
+                logger.warning(
+                    "Mooncake store full on %d/%d keys after %d attempt(s); "
+                    "sleeping %.2fs and retrying. Increase "
+                    "mooncake.global_segment_size on producer/consumer or "
+                    "speed up the consumer to avoid this. elapsed=%.1fs/%.1fs",
+                    len(store_full),
+                    len(pending_keys),
+                    attempt,
+                    self._store_full_wait,
+                    elapsed,
+                    self._store_full_max_wait,
+                )
+                last_log = now
+
+            time.sleep(self._store_full_wait)
+            pending_keys = [pending_keys[i] for i in store_full]
+            pending_ptrs = [pending_ptrs[i] for i in store_full]
+            pending_sizes = [pending_sizes[i] for i in store_full]
 
     def drain(self) -> None:
         """Wait for every in-flight transfer to finish."""
@@ -310,7 +424,11 @@ class GPUSendBuffer(_GPUBuffer):
         nbytes = tensor.numel() * tensor.element_size()
 
         if offset + nbytes > self.size:
-            raise ValueError(f"Buffer overflow: need {offset + nbytes}, have {self.size}")
+            raise ValueError(
+                f"GPUSendBuffer overflow: tensor needs {offset + nbytes} B, buffer is "
+                f"{self.size} B. GPU send buffer is sized from mooncake.host_buffer_size; "
+                f"increase that or lower max_seq_length / len(aux_hidden_states_layers)."
+            )
 
         gpu_view = self._tensor[offset : offset + nbytes]
         gpu_view.copy_(tensor.view(torch.uint8).view(-1))

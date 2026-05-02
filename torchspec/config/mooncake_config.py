@@ -62,11 +62,15 @@ class MooncakeConfig:
     get_batch_size: int = 1
     max_seq_len: int = 8192
     hidden_dim: int = 4096
+    num_aux_layers: int = 3
     async_put_pool_size: int | None = None
     store_full_error_codes: Tuple[int, ...] = (-200,)
     store_full_wait_seconds: float = 0.5
     store_full_log_interval_seconds: float = 5.0
-    store_full_max_wait_seconds: float = 0.0
+    # Default 600s covers the typical inference→trainer warmup gap (sglang
+    # init + FSDP/NCCL setup can take a couple of minutes on the first run).
+    # 0 disables retry and reverts to fail-fast on -200.
+    store_full_max_wait_seconds: float = 600.0
     get_retry_wait_seconds: float = 0.5
     get_retry_log_interval_seconds: float = 10.0
     get_retry_max_wait_seconds: float = 60.0
@@ -84,13 +88,44 @@ class MooncakeConfig:
             if isinstance(val, str):
                 setattr(self, field_name, self.parse_size(val))
 
+        # Floor used to validate explicit host_buffer_size overrides — bare
+        # minimum to fit one prefill, no extra headroom. Below this, the user
+        # is asking for trouble at first put().
+        host_buffer_floor = calculate_eagle3_buffer_size(
+            max_seq_len=self.max_seq_len,
+            batch_size=1,
+            hidden_dim=self.hidden_dim,
+            num_aux_layers=self.num_aux_layers,
+            safety_margin=1.1,
+        )
+
         if self.host_buffer_size is None:
             # put() stages one sample at a time, so batch_size=1
             self.host_buffer_size = calculate_eagle3_buffer_size(
                 max_seq_len=self.max_seq_len,
                 batch_size=1,
                 hidden_dim=self.hidden_dim,
+                num_aux_layers=self.num_aux_layers,
                 safety_margin=2.0,
+            )
+        elif int(self.host_buffer_size) < host_buffer_floor:
+            from torchspec.utils.logging import logger
+
+            logger.warning(
+                "MooncakeConfig.host_buffer_size=%d B is below the predicted "
+                "worst-case for a single put() at "
+                "(max_seq_len=%d, hidden_dim=%d, num_aux_layers=%d, bf16) which "
+                "is %d B (1.1x floor). First put() will likely raise "
+                "HostBuffer overflow. Increase mooncake.host_buffer_size, "
+                "lower max_seq_length, or shrink len(aux_hidden_states_layers). "
+                "If pinned memory is the constraint, lower "
+                "mooncake.async_put_pool_size to free room for a larger "
+                "per-buffer allocation.",
+                int(self.host_buffer_size),
+                self.max_seq_len,
+                self.hidden_dim,
+                self.num_aux_layers,
+                host_buffer_floor,
             )
 
         if self.async_put_pool_size is None:
@@ -103,7 +138,23 @@ class MooncakeConfig:
                 max_seq_len=self.max_seq_len,
                 batch_size=self.get_batch_size,
                 hidden_dim=self.hidden_dim,
+                num_aux_layers=self.num_aux_layers,
             )
+
+        from torchspec.transfer.mooncake.helpers import _format_bytes
+        from torchspec.utils.logging import logger
+
+        logger.info(
+            "MooncakeConfig sizing: host_buffer_size=%s × pool=%d (per-pool pinned %s), "
+            "gpu_buffer_size=%s, geometry=(seq=%d, hidden=%d, aux=%d, bf16)",
+            _format_bytes(int(self.host_buffer_size)),
+            int(self.async_put_pool_size),
+            _format_bytes(int(self.host_buffer_size) * int(self.async_put_pool_size)),
+            _format_bytes(int(self.gpu_buffer_size)) if self.gpu_buffer_size else "n/a",
+            self.max_seq_len,
+            self.hidden_dim,
+            self.num_aux_layers,
+        )
 
     @classmethod
     def from_flat_args(cls, args) -> "MooncakeConfig":
@@ -161,6 +212,14 @@ class MooncakeConfig:
                 getattr(args, "max_seq_length", 8192),
             ),
             "hidden_dim": getattr(args, "mooncake_hidden_dim", 4096),
+            "num_aux_layers": (
+                getattr(args, "mooncake_num_aux_layers", None)
+                or (
+                    len(args.aux_hidden_states_layers)
+                    if getattr(args, "aux_hidden_states_layers", None)
+                    else 3
+                )
+            ),
             "get_retry_max_wait_seconds": getattr(
                 args, "mooncake_get_retry_max_wait_seconds", 60.0
             ),
@@ -169,6 +228,15 @@ class MooncakeConfig:
             ),
             "get_retry_log_interval_seconds": getattr(
                 args, "mooncake_get_retry_log_interval_seconds", 10.0
+            ),
+            "store_full_max_wait_seconds": getattr(
+                args, "mooncake_store_full_max_wait_seconds", 600.0
+            ),
+            "store_full_wait_seconds": getattr(
+                args, "mooncake_store_full_wait_seconds", 0.5
+            ),
+            "store_full_log_interval_seconds": getattr(
+                args, "mooncake_store_full_log_interval_seconds", 5.0
             ),
         }
 
@@ -190,6 +258,10 @@ class MooncakeConfig:
         os.environ["MOONCAKE_GLOBAL_SEGMENT_SIZE"] = str(self.global_segment_size)
         os.environ["MOONCAKE_LOCAL_BUFFER_SIZE"] = str(self.local_buffer_size)
         os.environ["MOONCAKE_HOST_BUFFER_SIZE"] = str(self.host_buffer_size)
+        os.environ["MOONCAKE_MAX_SEQ_LEN"] = str(self.max_seq_len)
+        os.environ["MOONCAKE_HIDDEN_DIM"] = str(self.hidden_dim)
+        os.environ["MOONCAKE_NUM_AUX_LAYERS"] = str(self.num_aux_layers)
+        os.environ["MOONCAKE_KV_LEASE_TTL_S"] = str(self.kv_lease_ttl_s)
         os.environ["MOONCAKE_PROTOCOL"] = self.protocol
         os.environ["MOONCAKE_DEVICE_NAME"] = self.device_name
         os.environ["MOONCAKE_ENABLE_GPU_DIRECT"] = "1" if self.enable_gpu_direct else "0"
@@ -245,6 +317,10 @@ class MooncakeConfig:
             ),
             local_buffer_size=int(os.getenv("MOONCAKE_LOCAL_BUFFER_SIZE", str(512 * 1024 * 1024))),
             host_buffer_size=host_buffer_size,
+            max_seq_len=int(os.getenv("MOONCAKE_MAX_SEQ_LEN", "8192")),
+            hidden_dim=int(os.getenv("MOONCAKE_HIDDEN_DIM", "4096")),
+            num_aux_layers=int(os.getenv("MOONCAKE_NUM_AUX_LAYERS", "3")),
+            kv_lease_ttl_s=float(os.getenv("MOONCAKE_KV_LEASE_TTL_S", "5.0")),
             async_put_pool_size=async_put_pool_size,
             protocol=os.getenv("MOONCAKE_PROTOCOL", "tcp"),
             device_name=os.getenv("MOONCAKE_DEVICE_NAME", ""),

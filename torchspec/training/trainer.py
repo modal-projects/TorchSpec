@@ -43,7 +43,22 @@ from torchspec.training import checkpoint
 from torchspec.training.data_fetcher import MooncakeDataFetcher, PrefetchedDataFetcher
 from torchspec.training.fsdp import init_empty_weights
 from torchspec.training.optimizer import BF16Optimizer
-from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
+# NOTE: EagleMooncakeStore is intentionally NOT imported at module load.
+# Importing the mooncake.engine .so loads its embedded Go runtime, and Go's
+# runtime initialization corrupts NCCL's first-collective state — the next
+# torch.distributed collective after mooncake load segfaults inside
+# runtime.sigfwd. The fix is to defer mooncake's load until AFTER NCCL has
+# completed at least one collective (any collective primes NCCL's internals
+# such that subsequent collectives coexist with mooncake fine). See
+# modal_probe_go_bug.py in the qwenvl-eagle repo for the bisection probe
+# that established this — mode=initialize crashes, mode=deferred (NCCL
+# warmup → mooncake load → second collective) passes cleanly.
+# We import EagleMooncakeStore lazily inside init_mooncake_store(); by the
+# time that's called, init_model() has already run fsdp2_load_full_state_dict
+# which performs the first NCCL collective via _broadcast_state_dict.
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 from torchspec.utils.logging import logger
 from torchspec.utils.processing import get_assistant_token_ids
 from torchspec.utils.profiling import TrainProfiler
@@ -73,7 +88,7 @@ class Trainer(abc.ABC):
         self.lr_scheduler = None
         self.data_fetcher: Optional[MooncakeDataFetcher] = None
         self.train_queue = None
-        self.mooncake_store: Optional[EagleMooncakeStore] = None
+        self.mooncake_store: Optional["EagleMooncakeStore"] = None
         self._eval_cache: list[dict] = []
 
         self.prof = TrainProfiler(args)
@@ -128,7 +143,15 @@ class Trainer(abc.ABC):
     def init_mooncake_store(
         self,
         mooncake_config: Optional[MooncakeConfig] = None,
-    ) -> EagleMooncakeStore:
+    ) -> "EagleMooncakeStore":
+        # Lazy import: loading mooncake.engine.so brings in its embedded Go
+        # runtime; doing that BEFORE NCCL has run any collective causes the
+        # next NCCL collective to segfault. By this point init_model() has
+        # already invoked fsdp2_load_full_state_dict → _broadcast_state_dict
+        # (the trainer's first NCCL collective), so NCCL is warmed up and
+        # mooncake can safely be loaded now. See module-level comment.
+        from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
+
         if mooncake_config is None:
             mooncake_config = MooncakeConfig.from_flat_args(self.args)
 

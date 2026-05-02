@@ -105,8 +105,19 @@ class MooncakeHiddenStateStore(ABC):
             for buf in self._host_buffer_pool._buffers:
                 self._register_buffer(buf.ptr, buf.size)
 
-            self._async_put_manager = AsyncPutManager(store=self._store, max_workers=pool_size)
-            logger.info("Async put manager created (pool_size=%d)", pool_size)
+            self._async_put_manager = AsyncPutManager(
+                store=self._store,
+                max_workers=pool_size,
+                store_full_error_codes=self.config.store_full_error_codes,
+                store_full_wait_seconds=self.config.store_full_wait_seconds,
+                store_full_max_wait_seconds=self.config.store_full_max_wait_seconds,
+                store_full_log_interval_seconds=self.config.store_full_log_interval_seconds,
+            )
+            logger.info(
+                "Async put manager created (pool_size=%d, store_full_max_wait=%.1fs)",
+                pool_size,
+                self.config.store_full_max_wait_seconds,
+            )
 
         if self.config.enable_gpu_direct and torch.cuda.is_available():
             self._setup_gpu_direct(device)

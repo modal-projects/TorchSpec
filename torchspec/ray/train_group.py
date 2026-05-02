@@ -87,6 +87,15 @@ class RayTrainGroup:
             ),
             **train_env_vars,
         }
+        # NCCL ↔ Mooncake-EFA in-process coexistence fix (see qwenvl-eagle's
+        # feedback_nccl_efa_inprocess_workaround.md). Forward these from the
+        # parent if set; they keep NCCL on internal Socket transport so
+        # libfabric stays clean for mooncake-EFA in the same Ray actor process.
+        # Ray's runtime_env.env_vars only propagates explicit keys, so we have
+        # to list them here — inheriting parent env doesn't happen otherwise.
+        for k in ("NCCL_IB_DISABLE", "NCCL_NET_PLUGIN", "NCCL_NET"):
+            if k in os.environ:
+                env_vars[k] = os.environ[k]
         if "TORCHINDUCTOR_CACHE_DIR" in os.environ:
             env_vars["TORCHINDUCTOR_CACHE_DIR"] = os.environ["TORCHINDUCTOR_CACHE_DIR"]
         env_vars.setdefault(
