@@ -132,6 +132,13 @@ class DataCollatorWithPadding:
                         for item in features
                     ]
                 )
+        # VLM-only: pass per-sample image_grid_thw lists straight through. Each
+        # entry is a list of (T, H, W) tuples in image-appearance order. The
+        # trainer flattens across the batch and converts to LongTensor before
+        # calling get_rope_index — keeping it as Python lists here avoids
+        # special-casing variable image counts in the padding helpers.
+        if all("image_grid_thw" in item for item in features):
+            batch["image_grid_thw"] = [item["image_grid_thw"] for item in features]
         return batch
 
 

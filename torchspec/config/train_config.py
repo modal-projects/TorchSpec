@@ -44,6 +44,16 @@ class DatasetConfig:
     prompt_key: str = "conversations"
     shuffle_dataset: bool = True
     train_data_path: str = ""
+    # VLM: image-grid_thw computation at preprocessing time. Required for
+    # Qwen-VL (and Qwen3.5-VL) targets so the trainer can construct 3D mrope
+    # position_ids. Leave None for text-only runs — the dataset preprocessor
+    # skips PIL loading entirely when the chat template has no image_placeholder
+    # OR these are unset. Values match the Qwen image_processor's smart_resize
+    # contract: factor = patch_size * spatial_merge_size.
+    vlm_min_pixels: Optional[int] = None
+    vlm_max_pixels: Optional[int] = None
+    vlm_patch_size: Optional[int] = None
+    vlm_spatial_merge_size: Optional[int] = None
 
 
 @dataclass

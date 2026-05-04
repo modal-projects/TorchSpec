@@ -189,6 +189,7 @@ class AsyncTrainingController:
                         formatted_prompt=sample.get("formatted_prompt"),
                         metadata=sample.get("metadata", {}),
                         multimodal_inputs=sample.get("multimodal_inputs"),
+                        image_grid_thw=sample.get("image_grid_thw"),
                     )
                 else:
                     entry = InferenceInput(
@@ -491,6 +492,7 @@ class AsyncTrainingController:
                         tensor_dtypes=result.tensor_dtypes,
                         packed_loss_mask=result.packed_loss_mask,
                         last_turn_loss_only=last_turn_loss_only,
+                        image_grid_thw=result.image_grid_thw,
                     )
                 )
 

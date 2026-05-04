@@ -491,6 +491,7 @@ class AsyncInferenceManager:
             tensor_dtypes=output.get("tensor_dtypes", {}),
             packed_loss_mask=output.get("packed_loss_mask", entry.packed_loss_mask),
             metadata=entry.metadata,
+            image_grid_thw=entry.image_grid_thw,
         )
 
     async def _forward_results(self, results: list[tuple[InferenceInput, Any | Exception]]) -> int:

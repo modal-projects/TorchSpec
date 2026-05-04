@@ -20,6 +20,8 @@
 
 """Inference engine creation and initialization with Ray placement groups."""
 
+import os
+
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
@@ -192,6 +194,37 @@ def _prepare_sgl_engines(
 
     SglRayActor = ray.remote(SglEngine)
     env_vars = get_torchspec_env_vars()
+    # Mirror RayTrainGroup: skip aws-ofi-nccl on SglEngine actors. sglang TP
+    # is intra-node (NVLink/SHM/P2P), and OFI plugin init races on EFA NIC
+    # claim — rank 0 hits "No eligible providers" and segfaults while ranks
+    # 1-N succeed. Setting NCCL_NET_PLUGIN=none here avoids the probe entirely.
+    for _k in ("NCCL_IB_DISABLE", "NCCL_NET_PLUGIN", "NCCL_NET"):
+        if _k in os.environ:
+            env_vars[_k] = os.environ[_k]
+
+    # ── MODAL FORK: per-actor EFA NIC pin for DP>1 inference ──────────────
+    # See plan i-have-verified-that-eager-goblet.md, Change 4. EFA assumes
+    # one libfabric domain per NIC per process; when N>1 SglEngine actors
+    # share a single NIC, libfabric layers the SMR (shared-memory) provider
+    # as a peer CQ for intra-node loopback, and smr_ep_progress segfaults
+    # under concurrent CQ polling on the first hidden-state flush.
+    # Workaround: each actor gets a distinct NIC via per-actor MC_MS_FILTERS.
+    # NIC pool is exported by modal_train_torchspec.py from the local
+    # /sys/class/infiniband enumeration; on a Modal H200:8 EFA node there
+    # are 16 rdmap* NICs available, so DP=8 fits comfortably with 8 spare.
+    # Future TorchSpec sync: preserve this block or address upstream.
+    _efa_nic_pool = [n for n in os.environ.get("TORCHSPEC_EFA_NIC_POOL", "").split(",") if n]
+    if _efa_nic_pool:
+        assert len(_efa_nic_pool) >= num_engines, (
+            f"TORCHSPEC_EFA_NIC_POOL has {len(_efa_nic_pool)} NICs but need "
+            f"≥{num_engines} for one-process-per-NIC at DP={num_engines}. "
+            f"Reduce inference DP or check Modal allocated EFA hardware."
+        )
+        logger.info(
+            f"EFA NIC round-robin enabled: {len(_efa_nic_pool)} NICs available, "
+            f"assigning one per SglEngine actor (DP={num_engines})"
+        )
+    # ── END MODAL FORK ─────────────────────────────────────────────────────
 
     # Step 1: Create all engine actors (without calling init yet)
     engines = []
@@ -207,11 +240,16 @@ def _prepare_sgl_engines(
             placement_group_bundle_index=reordered_bundle_indices[bundle_offset],
         )
 
+        # MODAL FORK: per-actor MC_MS_FILTERS (see comment block above).
+        per_actor_env_vars = dict(env_vars)
+        if _efa_nic_pool:
+            per_actor_env_vars["MC_MS_FILTERS"] = _efa_nic_pool[i]
+
         engine = SglRayActor.options(
             num_cpus=0.2,
             num_gpus=0.2,
             scheduling_strategy=scheduling_strategy,
-            runtime_env={"env_vars": env_vars},
+            runtime_env={"env_vars": per_actor_env_vars},
         ).remote(
             args=args,
             rank=i,
@@ -335,6 +373,11 @@ def _prepare_vllm_engines(
 
     VllmRayActor = ray.remote(VllmEngine)
     env_vars = get_torchspec_env_vars()
+    # Mirror RayTrainGroup: skip aws-ofi-nccl on inference actors. TP is
+    # intra-node (NVLink/SHM/P2P); OFI plugin init races on EFA NIC claim.
+    for _k in ("NCCL_IB_DISABLE", "NCCL_NET_PLUGIN", "NCCL_NET"):
+        if _k in os.environ:
+            env_vars[_k] = os.environ[_k]
 
     engines = []
     for i in range(num_engines):
@@ -472,6 +515,11 @@ def _create_and_init_actors(
         )
 
         env_vars = get_torchspec_env_vars()
+        # Mirror RayTrainGroup: skip aws-ofi-nccl on inference actors. TP is
+        # intra-node (NVLink/SHM/P2P); OFI plugin init races on EFA NIC claim.
+        for _k in ("NCCL_IB_DISABLE", "NCCL_NET_PLUGIN", "NCCL_NET"):
+            if _k in os.environ:
+                env_vars[_k] = os.environ[_k]
 
         constructor_kwargs = {
             "args": args,

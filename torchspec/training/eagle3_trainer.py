@@ -156,6 +156,8 @@ class Eagle3Trainer(Trainer):
                 "target_lm_head is required but was None. "
                 "Set compute_logits_in_trainer=True or provide a TargetLMHead."
             )
+
+        self._init_mrope_config(target_model_path)
         self.target_lm_head_weight = self.target_lm_head.lm_head.weight
         self.verifier_norm = self.target_lm_head.norm
 
@@ -255,6 +257,101 @@ class Eagle3Trainer(Trainer):
 
         logger.info(f"[Rank {self.dp_rank}] TargetLMHead initialized and synced")
 
+    def _init_mrope_config(self, target_model_path: str) -> None:
+        """Read VL-specific config fields needed for 3D mrope position_ids.
+
+        Optional / only consulted when a batch carries image_grid_thw. For
+        text-only target models these stay None and `_build_mrope_position_ids`
+        short-circuits, leaving the existing arange fallback in place.
+        """
+        from transformers import AutoConfig
+
+        try:
+            cfg = AutoConfig.from_pretrained(target_model_path, trust_remote_code=True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"[Rank {self.dp_rank}] Could not read AutoConfig for mrope IDs "
+                f"({e!r}); 3D mrope position_ids disabled."
+            )
+            cfg = None
+
+        # Qwen-VL family stores these at the top level of the multimodal config.
+        self._vision_start_token_id = getattr(cfg, "vision_start_token_id", None) if cfg else None
+        self._vision_end_token_id = getattr(cfg, "vision_end_token_id", None) if cfg else None
+        self._image_token_id = getattr(cfg, "image_token_id", None) if cfg else None
+        self._video_token_id = getattr(cfg, "video_token_id", None) if cfg else None
+        vision_cfg = getattr(cfg, "vision_config", None) if cfg else None
+        self._mrope_spatial_merge_size = (
+            getattr(vision_cfg, "spatial_merge_size", None) if vision_cfg else None
+        )
+
+        if self._image_token_id is not None and self._mrope_spatial_merge_size is not None:
+            logger.info(
+                f"[Rank {self.dp_rank}] mrope config: vision_start={self._vision_start_token_id} "
+                f"vision_end={self._vision_end_token_id} image={self._image_token_id} "
+                f"video={self._video_token_id} spatial_merge_size={self._mrope_spatial_merge_size}"
+            )
+
+    def _build_mrope_position_ids(self, batch: dict) -> Optional[torch.Tensor]:
+        """Compute 3D mrope position_ids for a VLM batch. None if text-only.
+
+        Returns a (3, B, T) LongTensor matching the padded batch shape, with
+        positions filled in over the unpadded prefix per attention_mask and
+        zeros elsewhere. Falls back to None — and lets `Eagle3Model.forward`
+        use its arange fallback — when:
+          * no batch element carries an image_grid_thw, OR
+          * the target's mrope config wasn't found (text-only model).
+        """
+        grid_thw_list = batch.get("image_grid_thw")
+        if not grid_thw_list:
+            return None
+        if not any(g is not None and len(g) > 0 for g in grid_thw_list):
+            return None
+        if self._image_token_id is None or self._mrope_spatial_merge_size is None:
+            # Defensive: VLM batch but no mrope config — keep the arange
+            # fallback rather than throwing.
+            logger.warning(
+                f"[Rank {self.dp_rank}] image_grid_thw present in batch but mrope "
+                "config missing on target model; falling back to 1D arange."
+            )
+            return None
+
+        from torchspec.utils.mrope import get_rope_index
+
+        input_ids = batch["input_ids"]
+        attention_mask = batch.get("attention_mask")
+        B, T = input_ids.shape
+        device = input_ids.device
+        position_ids = torch.zeros(3, B, T, dtype=torch.long, device=device)
+
+        for b in range(B):
+            per_sample_grids = grid_thw_list[b] if grid_thw_list[b] else []
+            am = attention_mask[b : b + 1] if attention_mask is not None else None
+            if not per_sample_grids:
+                # Text-only sample inside a mixed batch: identity arange over
+                # the unpadded prefix on all 3 mrope axes.
+                seq_len = (
+                    int(attention_mask[b].sum().item()) if attention_mask is not None else T
+                )
+                position_ids[:, b, :seq_len] = (
+                    torch.arange(seq_len, device=device).unsqueeze(0).expand(3, -1)
+                )
+                continue
+            image_grid_thw = torch.tensor(per_sample_grids, dtype=torch.long, device=device)
+            sample_pos, _ = get_rope_index(
+                input_ids[b : b + 1],
+                image_grid_thw=image_grid_thw,
+                attention_mask=am,
+                spatial_merge_size=int(self._mrope_spatial_merge_size),
+                vision_start_token_id=int(self._vision_start_token_id),
+                vision_end_token_id=int(self._vision_end_token_id),
+                image_token_id=int(self._image_token_id),
+                video_token_id=int(self._video_token_id) if self._video_token_id else None,
+            )
+            position_ids[:, b : b + 1, :] = sample_pos
+
+        return position_ids
+
     # ------------------------------------------------------------------
     # Forward / backward
     # ------------------------------------------------------------------
@@ -288,12 +385,17 @@ class Eagle3Trainer(Trainer):
             )
         del target_hidden_states
 
+        position_ids = self._build_mrope_position_ids(batch)
+        if position_ids is not None:
+            position_ids = position_ids.cuda()
+
         plosses, _, acces = self.model(
             input_ids=input_ids,
             attention_mask=batch["attention_mask"].cuda(),
             target=target,
             loss_mask=loss_mask,
             hidden_states=batch["hidden_states"].cuda(),
+            position_ids=position_ids,
         )
         return plosses, acces
 

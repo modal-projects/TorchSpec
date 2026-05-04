@@ -160,6 +160,15 @@ class Eagle3Model(nn.Module):
                 device=device,
             )
             position_ids = position_ids.unsqueeze(0).view(-1, seq_length)
+        elif position_ids.dim() == 3:
+            # 3D mrope path: position_ids is (3, B, T) for T/H/W axes (Qwen-VL).
+            # Pass through unchanged — `LlamaInterleavedMRotaryEmbedding.forward`
+            # handles either (3, B, T) directly or (B, T) auto-broadcast.
+            assert position_ids.shape[-1] == seq_length, (
+                f"3D position_ids T axis ({position_ids.shape[-1]}) must equal "
+                f"seq_length ({seq_length})"
+            )
+            position_ids = position_ids.long()
         else:
             position_ids = position_ids.view(-1, seq_length).long()
 

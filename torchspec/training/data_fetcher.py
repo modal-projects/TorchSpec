@@ -45,6 +45,10 @@ class TrainSample:
     tensor_dtypes: Optional[Dict[str, torch.dtype]] = None
     packed_loss_mask: Optional[str] = None
     last_turn_loss_only: Optional[bool] = None
+    # VLM-only: list of (T, H, W) per image, ordered by appearance in
+    # input_ids. Drives 3D mrope position_id construction in the trainer.
+    # None for text-only samples — trainer falls back to 1D arange.
+    image_grid_thw: Optional[List[List[int]]] = None
 
 
 class MooncakeDataset(IterableDataset):
@@ -126,6 +130,12 @@ class MooncakeDataset(IterableDataset):
             result["packed_loss_mask"] = sample.packed_loss_mask
         if sample.last_turn_loss_only is not None:
             result["last_turn_loss_only"] = sample.last_turn_loss_only
+        if sample.image_grid_thw is not None:
+            # Per-image (T, H, W). Stored as a non-tensor list so the collator
+            # treats it as metadata (no padding) — semantics differ from the
+            # padded sequence tensors. The trainer converts to a LongTensor
+            # right before calling get_rope_index.
+            result["image_grid_thw"] = sample.image_grid_thw
         return result
 
     def _cleanup_mooncake_data(self, sample: TrainSample) -> None:

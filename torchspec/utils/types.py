@@ -38,6 +38,12 @@ class InferenceInput:
     formatted_prompt: str | None = None
     metadata: dict = field(default_factory=dict)
     multimodal_inputs: dict = None
+    # VLM-only: list of (T, H, W) image grid sizes — one per image in
+    # multimodal_inputs.images, in the order they appear. Computed at
+    # preprocessing time from PIL header dims via Qwen smart_resize. Used by
+    # the trainer to construct 3D mrope position_ids without ever loading
+    # pixel bytes. None for text-only samples.
+    image_grid_thw: list[list[int]] | None = None
 
 
 @dataclass
@@ -50,3 +56,7 @@ class InferenceOutput:
     tensor_dtypes: dict[str, torch.dtype] | None = None
     packed_loss_mask: str | None = None
     metadata: dict = field(default_factory=dict)
+    # Mirrored from InferenceInput.image_grid_thw so it's available on the
+    # train side after dispatch (the train queue carries InferenceOutput-derived
+    # TrainSamples and never re-reads the raw prompt buffer).
+    image_grid_thw: list[list[int]] | None = None

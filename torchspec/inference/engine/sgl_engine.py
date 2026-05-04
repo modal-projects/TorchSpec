@@ -58,7 +58,6 @@ _PROTECTED_ENGINE_KEYS = frozenset(
         "dist_timeout",
         "enable_multimodal",
         "allow_auto_truncate",
-        "context_length",
     }
 )
 
@@ -262,7 +261,6 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
                 "trust_remote_code": getattr(self.args, "trust_remote_code", True),
                 "chunked_prefill_size": -1,
                 "allow_auto_truncate": True,
-                **({"context_length": max_seq_length} if max_seq_length else {}),
                 **(
                     {"spec_training_store_last_hidden_states": False}
                     if not self._store_last_hidden_states
@@ -270,6 +268,14 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
                 ),
             }
         )
+
+        # context_length: explicit override via sglang_extra_args wins; fall
+        # back to max_seq_length. Multimodal sequences expand past
+        # max_seq_length after sglang's pad_input_ids_func runs (image_pad
+        # → N vision tokens), so VLM callers should set context_length to
+        # cover the post-expansion length plus sglang's 6-token margin.
+        if "context_length" not in engine_kwargs and max_seq_length:
+            engine_kwargs["context_length"] = max_seq_length
 
         # Decode mode: add speculative decoding and performance tuning params
         self._train_with_decode = getattr(self.args, "train_with_decode", False)
